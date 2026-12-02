@@ -1,0 +1,9 @@
+[Unit]
+Description=Sync daily Naruto wallpapers for Omarchy
+After=network-online.target graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/naruto-wallpaper-sync
+Nice=10
+IOSchedulingClass=idle

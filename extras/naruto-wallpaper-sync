@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""
+Daily wallpaper sync & triptych collage builder for the Omarchy 'naruto' theme.
+
+Fetches https://naruto-official.com/en/special/wallpaper (both gallery wallpapers
+and monthly calendar wallpapers), detects newly published images, composes a
+horizontal 3-panel triptych collage fitted to the monitor resolution, and applies
+it when the active Omarchy theme is 'naruto'.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BASE_URL = "https://naruto-official.com"
+PAGE_URL = f"{BASE_URL}/en/special/wallpaper"
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
+
+THEME_SLUG = "naruto"
+HOME = Path.home()
+BACKGROUNDS_DIR = HOME / ".config/omarchy/backgrounds" / THEME_SLUG
+THEME_DIR = HOME / ".config/omarchy/themes" / THEME_SLUG
+CURRENT_THEME_NAME_FILE = HOME / ".local/state/omarchy/current/theme.name"
+THEME_BG_STATE_FILE = HOME / ".local/state/omarchy/theme-backgrounds" / THEME_SLUG
+STATE_DIR = HOME / ".local/state/naruto-wallpaper"
+STATE_FILE = STATE_DIR / "state.json"
+CACHE_DIR = HOME / ".cache/naruto-wallpaper/raw"
+
+MAX_COLLAGES = 14
+MAX_RAW_CACHE = 60
+
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+WALLPAPER_RE = re.compile(r"/special/wallpaper_gallery/wallpaper/en/[^\"'\s<>]+")
+CALENDAR_RE = re.compile(r"/special/wallpaper_gallery/calendar/en/[^\"'\s<>]+")
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def fetch_bytes(url: str, retries: int = 5) -> bytes:
+    delays = [3, 6, 12, 20, 30]
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                return resp.read()
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            last_err = err
+            if attempt < retries - 1:
+                delay = delays[min(attempt, len(delays) - 1)]
+                log(f"Network error fetching {url}: {err}. Retrying in {delay}s...")
+                time.sleep(delay)
+    raise RuntimeError(f"Failed to fetch {url} after {retries} attempts: {last_err}")
+
+
+def sort_key_newest_first(path: str) -> tuple[int, int, str]:
+    """Order calendars and gallery wallpapers roughly newest-first."""
+    name = Path(path).name
+    if "/calendar/" in path:
+        # e.g. 2611_1_en.jpg -> (1, 2611, name)
+        m = re.match(r"(\d+)_(\d+)", name)
+        if m:
+            return (2, int(m.group(1)) * 100 + int(m.group(2)), name)
+        return (2, 0, name)
+    # e.g. 156_261101_wp_en.jpg -> leading numeric ID increases monotonically
+    m = re.match(r"(\d+)_", name)
+    if m:
+        return (1, int(m.group(1)), name)
+    return (0, 0, name)
+
+
+def scrape_wallpapers() -> tuple[list[str], list[str]]:
+    """Return (gallery_paths, calendar_paths) sorted newest-first."""
+    html = fetch_bytes(PAGE_URL).decode("utf-8", errors="replace")
+
+    def clean(matches: list[str]) -> list[str]:
+        unique = set()
+        for p in matches:
+            if "/thumbnail/" in p:
+                continue
+            if not p.lower().endswith(IMAGE_EXTS):
+                continue
+            unique.add(p)
+        return sorted(unique, key=sort_key_newest_first, reverse=True)
+
+    gallery = clean(WALLPAPER_RE.findall(html))
+    calendars = clean(CALENDAR_RE.findall(html))
+    return gallery, calendars
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            log("Warning: corrupted state file, starting fresh.")
+    return {
+        "known": [],
+        "pending_new": [],
+        "shown_cycle": [],
+        "last_run_date": "",
+        "last_featured": "",
+        "last_collage": "",
+    }
+
+
+def save_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def get_monitor_resolution() -> tuple[int, int]:
+    """Detect primary monitor resolution via hyprctl, falling back to 1920x1080."""
+    try:
+        out = subprocess.check_output(
+            ["hyprctl", "monitors", "-j"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            text=True,
+        )
+        monitors = json.loads(out)
+        if monitors:
+            # Prefer focused monitor, otherwise largest width
+            mon = next((m for m in monitors if m.get("focused")), monitors[0])
+            w = int(mon.get("width", 1920))
+            h = int(mon.get("height", 1080))
+            if w >= 800 and h >= 600:
+                return w, h
+    except Exception:
+        pass
+    return 1920, 1080
+
+
+def download_raw(rel_path: str) -> Path:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    kind = "cal" if "/calendar/" in rel_path else "wp"
+    safe_name = f"{kind}_{Path(rel_path).name}"
+    dest = CACHE_DIR / safe_name
+    if dest.exists() and dest.stat().st_size > 1024:
+        os.utime(dest, None)
+        return dest
+
+    url = f"{BASE_URL}{rel_path}"
+    log(f"Downloading {url}")
+    data = fetch_bytes(url)
+    if len(data) < 1024:
+        raise RuntimeError(f"Downloaded file too small ({len(data)} bytes): {url}")
+
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_bytes(data)
+    # Verify ImageMagick can identify the file
+    subprocess.run(
+        ["magick", "identify", str(tmp)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    tmp.replace(dest)
+    prune_raw_cache()
+    return dest
+
+
+def prune_raw_cache() -> None:
+    if not CACHE_DIR.exists():
+        return
+    files = sorted(
+        [p for p in CACHE_DIR.iterdir() if p.is_file() and not p.name.endswith(".tmp")],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in files[MAX_RAW_CACHE:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def get_image_size(path: Path) -> tuple[int, int]:
+    out = subprocess.check_output(
+        ["magick", "identify", "-format", "%w %h", str(path)],
+        text=True,
+    ).strip()
+    w_str, h_str = out.split()
+    return int(w_str), int(h_str)
+
+
+def build_triptych(
+    left_img: Path,
+    center_img: Path,
+    right_img: Path,
+    output_path: Path,
+    width: int,
+    height: int,
+    highlight_new: bool = False,
+) -> None:
+    """
+    Compose a 3-panel horizontal triptych on a darkened, blurred ambient backdrop.
+    Preserves the full vertical artwork (including calendar text) without cropping.
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    center_h = int(height * 0.90)
+    side_h = int(height * 0.82)
+    center_max_w = int(width * 0.30)
+    side_max_w = int(width * 0.27)
+    gap = int(width * 0.028)
+
+    center_border_color = "#ff7b24" if highlight_new else "#d47635"
+    side_border_color = "#3b2c24"
+    center_border = 3 if highlight_new else 2
+    side_border = 2
+
+    with tempfile.TemporaryDirectory(prefix="naruto_collage_") as tmpdir:
+        tmp = Path(tmpdir)
+        bg_path = tmp / "bg.png"
+        l_panel = tmp / "left.png"
+        c_panel = tmp / "center.png"
+        r_panel = tmp / "right.png"
+
+        # 1. Ambient blurred & darkened backdrop from the featured center image
+        subprocess.run(
+            [
+                "magick",
+                str(center_img),
+                "-auto-orient",
+                "-resize",
+                f"{width}x{height}^",
+                "-gravity",
+                "center",
+                "-extent",
+                f"{width}x{height}",
+                "-blur",
+                "0x28",
+                "-modulate",
+                "88,110,100",
+                "-fill",
+                "#141110",
+                "-colorize",
+                "58%",
+                str(bg_path),
+            ],
+            check=True,
+        )
+
+        # 2. Prepare each panel with border & soft drop shadow
+        def make_panel(src: Path, dst: Path, max_w: int, max_h: int, border_px: int, border_col: str) -> tuple[int, int]:
+            framed = tmp / f"framed_{dst.name}"
+            subprocess.run(
+                [
+                    "magick",
+                    str(src),
+                    "-auto-orient",
+                    "-resize",
+                    f"{max_w}x{max_h}",
+                    "-bordercolor",
+                    border_col,
+                    "-border",
+                    str(border_px),
+                    str(framed),
+                ],
+                check=True,
+            )
+            fw, fh = get_image_size(framed)
+            subprocess.run(
+                [
+                    "magick",
+                    str(framed),
+                    "(",
+                    "+clone",
+                    "-background",
+                    "black",
+                    "-shadow",
+                    "72x18+0+10",
+                    ")",
+                    "+swap",
+                    "-background",
+                    "none",
+                    "-layers",
+                    "merge",
+                    "+repage",
+                    str(dst),
+                ],
+                check=True,
+            )
+            return fw, fh
+
+        lw, _ = make_panel(left_img, l_panel, side_max_w, side_h, side_border, side_border_color)
+        cw, _ = make_panel(center_img, c_panel, center_max_w, center_h, center_border, center_border_color)
+        rw, _ = make_panel(right_img, r_panel, side_max_w, side_h, side_border, side_border_color)
+
+        # Shadow expands canvas symmetrically in X, so center-gravity offsets stay exact!
+        left_x_offset = -((cw // 2) + gap + (lw // 2))
+        right_x_offset = (cw // 2) + gap + (rw // 2)
+
+        tmp_out = output_path.with_suffix(".tmp.jpg")
+        subprocess.run(
+            [
+                "magick",
+                str(bg_path),
+                str(l_panel),
+                "-gravity",
+                "center",
+                "-geometry",
+                f"{left_x_offset:+d}+0",
+                "-composite",
+                str(r_panel),
+                "-gravity",
+                "center",
+                "-geometry",
+                f"{right_x_offset:+d}+0",
+                "-composite",
+                str(c_panel),
+                "-gravity",
+                "center",
+                "-geometry",
+                "+0+0",
+                "-composite",
+                "-quality",
+                "92",
+                str(tmp_out),
+            ],
+            check=True,
+        )
+        tmp_out.replace(output_path)
+
+
+def prune_collages(keep_path: Path) -> None:
+    if not BACKGROUNDS_DIR.exists():
+        return
+    collages = sorted(
+        [
+            p
+            for p in BACKGROUNDS_DIR.iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+        ],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    kept = 0
+    for path in collages:
+        if path.resolve() == keep_path.resolve():
+            kept += 1
+            continue
+        if kept < MAX_COLLAGES:
+            kept += 1
+        else:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def current_theme_name() -> str:
+    try:
+        return CURRENT_THEME_NAME_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def remember_theme_background(collage_path: Path) -> None:
+    THEME_BG_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    THEME_BG_STATE_FILE.write_text(f"{collage_path}\n", encoding="utf-8")
+
+
+def apply_background(collage_path: Path) -> None:
+    omarchy_bin = shutil.which("omarchy") or "/usr/share/omarchy/bin/omarchy"
+    subprocess.run([omarchy_bin, "theme", "bg", "set", str(collage_path)], check=True)
+
+
+def notify_new_wallpaper(featured_path: str) -> None:
+    notifier = shutil.which("omarchy-notification-send") or shutil.which("notify-send")
+    if not notifier:
+        return
+    name = Path(featured_path).stem
+    msg = f"New Naruto wallpaper applied ({name})"
+    try:
+        if Path(notifier).name == "omarchy-notification-send":
+            subprocess.run([notifier, msg, "-t", "5000"], check=False)
+        else:
+            subprocess.run([notifier, "Naruto Wallpaper", msg], check=False)
+    except Exception:
+        pass
+
+
+def calendar_wp_month(rel_path: str) -> str | None:
+    """Return YYMM tag for monthly calendar images and their matching _wp gallery twins."""
+    name = Path(rel_path).name
+    if "/calendar/" in rel_path:
+        m = re.match(r"(\d{4})_", name)
+        return m.group(1) if m else None
+    m = re.match(r"\d+_(\d{4})\d{2}_wp", name)
+    return m.group(1) if m else None
+
+
+def conflicts_in_triptych(a: str, b: str) -> bool:
+    """Avoid pairing a monthly calendar with its identical non-calendar gallery twin."""
+    if a == b:
+        return True
+    ma = calendar_wp_month(a)
+    mb = calendar_wp_month(b)
+    if ma and mb and ma == mb:
+        # One is calendar and the other is the same month's _wp gallery counterpart
+        if ("/calendar/" in a) != ("/calendar/" in b):
+            return True
+    return False
+
+
+def pick_side_images(
+    featured: str,
+    all_known: list[str],
+    calendars: list[str],
+    first_run: bool,
+) -> tuple[str, str]:
+    pool = [p for p in all_known if not conflicts_in_triptych(p, featured)]
+    if len(pool) < 2:
+        pool = [p for p in all_known if p != featured]
+    if len(pool) < 2:
+        return featured, featured
+
+    non_cal_pool = [p for p in pool if "/calendar/" not in p]
+    cal_pool = [c for c in calendars if not conflicts_in_triptych(c, featured)]
+
+    if first_run:
+        # On first run, showcase a current monthly calendar on one side and a distinct recent gallery piece on the other
+        if cal_pool and non_cal_pool:
+            cal = cal_pool[0]
+            other = next((p for p in non_cal_pool if not conflicts_in_triptych(p, cal)), non_cal_pool[0])
+            return cal, other
+        return pool[0], pool[1]
+
+    # When featured isn't a calendar, include one of the current month's calendars ~35% of the time
+    if "/calendar/" not in featured and cal_pool and random.random() < 0.35:
+        cal = random.choice(cal_pool)
+        others = [p for p in pool if not conflicts_in_triptych(p, cal)]
+        if others:
+            other = random.choice(others)
+            pair = [cal, other]
+            random.shuffle(pair)
+            return pair[0], pair[1]
+
+    first = random.choice(pool)
+    second_pool = [p for p in pool if not conflicts_in_triptych(p, first)]
+    second = random.choice(second_pool) if second_pool else random.choice([p for p in pool if p != first])
+    return first, second
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync Naruto wallpapers for Omarchy")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Generate a fresh collage even if already updated today",
+    )
+    parser.add_argument(
+        "--force-apply",
+        action="store_true",
+        help="Apply the wallpaper even if the active Omarchy theme is not 'naruto'",
+    )
+    parser.add_argument(
+        "--only-if-active",
+        action="store_true",
+        help="Exit immediately without scraping if the active theme is not 'naruto'",
+    )
+    parser.add_argument(
+        "--ensure-applied",
+        action="store_true",
+        help="If already synced today and theme is active, ensure today's collage is set",
+    )
+    args = parser.parse_args()
+
+    active_theme = current_theme_name()
+    if args.only_if_active and active_theme != THEME_SLUG:
+        log(f"Active theme is '{active_theme}' (not '{THEME_SLUG}'); skipping.")
+        return 0
+
+    today = dt.date.today().isoformat()
+    state = load_state()
+
+    gallery, calendars = scrape_wallpapers()
+    scraped = calendars + gallery
+    if not scraped:
+        log("Error: no wallpapers found on naruto-official.com")
+        return 1
+
+    known: list[str] = state.get("known", [])
+    known_set = set(known)
+    pending_new: list[str] = state.get("pending_new", [])
+    shown_cycle: list[str] = state.get("shown_cycle", [])
+    first_run = len(known) == 0
+
+    if first_run:
+        known = list(scraped)
+        new_items: list[str] = []
+        log(f"Initial sync: indexed {len(gallery)} gallery wallpapers and {len(calendars)} calendars.")
+    else:
+        new_items = [p for p in scraped if p not in known_set]
+        if new_items:
+            log(f"Detected {len(new_items)} NEW Naruto wallpaper(s): {new_items}")
+            known = new_items + known
+            # Prepend newly discovered items (newest first) to pending_new queue
+            pending_set = set(pending_new)
+            pending_new = [p for p in new_items if p not in pending_set] + pending_new
+
+    already_ran_today = state.get("last_run_date") == today
+    last_collage_str = state.get("last_collage", "")
+    last_collage = Path(last_collage_str) if last_collage_str else None
+
+    if already_ran_today and not args.force and not new_items and last_collage and last_collage.exists():
+        log(f"Already updated today ({today}) and no new wallpapers detected.")
+        if (args.ensure_applied or args.force_apply) and (active_theme == THEME_SLUG or args.force_apply):
+            apply_background(last_collage)
+        return 0
+
+    # Pick today's featured wallpaper
+    is_new = False
+    if first_run:
+        # Showcase the newest gallery wallpaper as centerpiece (with calendar on side)
+        featured = gallery[0] if gallery else scraped[0]
+    elif pending_new:
+        featured = pending_new.pop(0)
+        is_new = True
+        log(f"Featuring newly detected wallpaper: {featured}")
+    else:
+        shown_set = set(shown_cycle)
+        remaining = [p for p in known if p not in shown_set]
+        if not remaining:
+            shown_cycle = []
+            last_feat = state.get("last_featured", "")
+            remaining = [p for p in known if p != last_feat] or list(known)
+        featured = random.choice(remaining)
+        log(f"Featuring daily rotation wallpaper: {featured}")
+
+    if featured not in shown_cycle:
+        shown_cycle.append(featured)
+
+    left_rel, right_rel = pick_side_images(featured, known, calendars, first_run=first_run)
+    log(f"Triptych panels -> left: {Path(left_rel).name}, center: {Path(featured).name}, right: {Path(right_rel).name}")
+
+    left_raw = download_raw(left_rel)
+    center_raw = download_raw(featured)
+    right_raw = download_raw(right_rel)
+
+    width, height = get_monitor_resolution()
+    short_hash = hashlib.sha1(f"{left_rel}|{featured}|{right_rel}".encode()).hexdigest()[:8]
+    feat_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(featured).stem)[:32]
+    tag = "new_" if is_new else ""
+    collage_name = f"{today}_{tag}{feat_stem}_{short_hash}.jpg"
+    collage_path = BACKGROUNDS_DIR / collage_name
+
+    log(f"Building {width}x{height} triptych -> {collage_path}")
+    build_triptych(
+        left_img=left_raw,
+        center_img=center_raw,
+        right_img=right_raw,
+        output_path=collage_path,
+        width=width,
+        height=height,
+        highlight_new=is_new,
+    )
+    prune_collages(collage_path)
+    remember_theme_background(collage_path)
+
+    # Also ensure theme preview.png exists so the theme looks great in menus
+    preview_path = THEME_DIR / "preview.png"
+    if THEME_DIR.exists() and not preview_path.exists():
+        try:
+            subprocess.run(
+                ["magick", str(collage_path), "-resize", "960x540", str(preview_path)],
+                check=True,
+            )
+        except Exception:
+            pass
+
+    state.update(
+        {
+            "known": known,
+            "pending_new": pending_new,
+            "shown_cycle": shown_cycle,
+            "last_run_date": today,
+            "last_featured": featured,
+            "last_collage": str(collage_path),
+            "last_panels": [left_rel, featured, right_rel],
+        }
+    )
+    save_state(state)
+
+    if active_theme == THEME_SLUG or args.force_apply:
+        log(f"Applying wallpaper to active theme '{active_theme or THEME_SLUG}'...")
+        apply_background(collage_path)
+        if is_new:
+            notify_new_wallpaper(featured)
+    else:
+        log(
+            f"Saved new Naruto collage to {collage_path}, but active theme is "
+            f"'{active_theme}' — will apply automatically when switching to '{THEME_SLUG}'."
+        )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

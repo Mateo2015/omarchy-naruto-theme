@@ -1,0 +1,8 @@
+#!/bin/bash
+# When switching to the 'naruto' theme, ensure today's wallpaper collage is synced & applied.
+
+THEME_NAME="$1"
+if [[ "$THEME_NAME" == "naruto" && -x "$HOME/.local/bin/naruto-wallpaper-sync" ]]; then
+  setsid "$HOME/.local/bin/naruto-wallpaper-sync" --ensure-applied \
+    >>"$HOME/.local/state/naruto-wallpaper/hook.log" 2>&1 </dev/null &
+fi
