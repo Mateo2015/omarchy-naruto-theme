@@ -39,17 +39,23 @@ Download wallpapers of your choice directly from <https://naruto-official.com/en
 #### Install the optional sync script
 
 ```bash
+# 0. Clone the repo temporarily (Omarchy marketplace installs do not check out extras/)
+git clone --depth 1 https://github.com/Mateo2015/omarchy-naruto-theme /tmp/omarchy-naruto-theme
+
 # 1. Install the downloader script
-install -Dm755 extras/naruto-wallpaper-sync ~/.local/bin/naruto-wallpaper-sync
+install -Dm755 /tmp/omarchy-naruto-theme/extras/naruto-wallpaper-sync ~/.local/bin/naruto-wallpaper-sync
 
 # 2. (Optional) Hook to apply/sync the collage when switching to the naruto theme
-install -Dm755 extras/naruto-wallpaper.hook ~/.config/omarchy/hooks/theme-set.d/naruto-wallpaper
+install -Dm755 /tmp/omarchy-naruto-theme/extras/naruto-wallpaper.hook ~/.config/omarchy/hooks/theme-set.d/naruto-wallpaper
 
 # 3. (Optional) Daily systemd user timer to fetch newly published wallpapers
-install -Dm644 extras/naruto-wallpaper.service ~/.config/systemd/user/naruto-wallpaper.service
-install -Dm644 extras/naruto-wallpaper.timer ~/.config/systemd/user/naruto-wallpaper.timer
+install -Dm644 /tmp/omarchy-naruto-theme/extras/naruto-wallpaper.service ~/.config/systemd/user/naruto-wallpaper.service
+install -Dm644 /tmp/omarchy-naruto-theme/extras/naruto-wallpaper.timer ~/.config/systemd/user/naruto-wallpaper.timer
 systemctl --user daemon-reload
 systemctl --user enable --now naruto-wallpaper.timer
+
+# Clean up temporary clone
+rm -rf /tmp/omarchy-naruto-theme
 
 # Run an initial sync right away
 ~/.local/bin/naruto-wallpaper-sync --force-apply
