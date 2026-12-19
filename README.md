@@ -32,9 +32,14 @@ Download wallpapers of your choice directly from <https://naruto-official.com/en
 
 > **Note:** `omarchy theme install` **never** installs, copies, or executes scripts from `extras/`. Everything in `extras/` is completely optional and must be installed manually if you want it.
 
-`extras/naruto-wallpaper-sync` is an **optional helper script whose sole purpose is to download official wallpapers directly from `naruto-official.com`**, compose a 3-panel 16:9 triptych collage fitted to your monitor resolution, and save it to `~/.config/omarchy/backgrounds/naruto/`.
+`extras/naruto-wallpaper-sync` is an **optional helper script whose sole purpose is to download official wallpapers directly from `naruto-official.com`**, compose a 3-panel 16:9 triptych collage fitted to your monitor resolution, and save it to `~/.config/omarchy/backgrounds/naruto/`. When `ffmpeg` and `python-cairo` are installed, it renders each collage as a seamless-loop 10s 30fps `.mp4` video (subtle ambient pan, pulsing chakra aura, border sheen, drifting embers and leaves, and gentle panel float) played natively by Omarchy; otherwise, it automatically falls back to a static `.jpg`.
 
-**Requirements:** `python3` and `imagemagick` (`magick`).
+**Requirements:** `python3` and `imagemagick` (`magick`).  
+**Optional (for animated `.mp4` loops):** `ffmpeg` and `python-cairo` (`pycairo`).
+
+Useful flags:
+- `--static`: generate a static `.jpg` triptych instead of an animated `.mp4`.
+- `--reanimate`: rebuild today's existing triptych panels as an animated `.mp4` (or `.jpg` with `--static`) without scraping or advancing the rotation.
 
 #### Install the optional sync script
 

@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -47,8 +48,15 @@ MAX_COLLAGES = 14
 MAX_RAW_CACHE = 60
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+VIDEO_EXTS = (".mp4", ".webm", ".mkv", ".mov")
+COLLAGE_EXTS = IMAGE_EXTS + VIDEO_EXTS
 WALLPAPER_RE = re.compile(r"/special/wallpaper_gallery/wallpaper/en/[^\"'\s<>]+")
 CALENDAR_RE = re.compile(r"/special/wallpaper_gallery/calendar/en/[^\"'\s<>]+")
+
+ANIM_FPS = 30
+ANIM_DURATION_SEC = 10
+ANIM_CRF = 20
+ANIM_PRESET = "medium"
 
 
 def log(msg: str) -> None:
@@ -345,6 +353,526 @@ def build_triptych(
         tmp_out.replace(output_path)
 
 
+def _draw_konoha_leaf(ctx, size: float) -> None:
+    """Draw a subtle stylized leaf silhouette centered at (0, 0)."""
+    ctx.new_path()
+    ctx.move_to(-size * 0.9, 0.0)
+    ctx.curve_to(-size * 0.35, -size * 0.62, size * 0.42, -size * 0.56, size * 0.92, 0.0)
+    ctx.curve_to(size * 0.42, size * 0.56, -size * 0.35, size * 0.62, -size * 0.9, 0.0)
+    ctx.close_path()
+    ctx.fill()
+
+    # Stem & delicate center vein
+    ctx.set_line_width(max(0.8, size * 0.07))
+    ctx.move_to(-size * 1.12, 0.0)
+    ctx.line_to(size * 0.72, 0.0)
+    ctx.stroke()
+
+
+def _rect_perimeter_point(s: float, w: float, h: float) -> tuple[float, float]:
+    """Map arc-length s around a rectangle of size (w, h) centered at (0, 0)."""
+    perim = 2.0 * (w + h)
+    s = s % perim
+    hw = w * 0.5
+    hh = h * 0.5
+    if s < w:
+        return (-hw + s, -hh)
+    s -= w
+    if s < h:
+        return (hw, -hh + s)
+    s -= h
+    if s < w:
+        return (hw - s, hh)
+    s -= w
+    return (-hw, hh - s)
+
+
+def _draw_border_sheen(ctx, cairo_mod, cw: float, ch: float, t: float, highlight_new: bool) -> None:
+    """Draw two opposite-phase chakra light glints gliding along the center panel border."""
+    perim = 2.0 * (cw + ch)
+    trail_len = perim * 0.14
+    steps = 28
+    step = trail_len / steps
+
+    outer_rgb = (1.0, 0.482, 0.141) if highlight_new else (0.94, 0.50, 0.16)
+    core_rgb = (1.0, 0.87, 0.58) if highlight_new else (1.0, 0.82, 0.49)
+
+    ctx.save()
+    ctx.set_operator(cairo_mod.OPERATOR_ADD)
+    ctx.set_line_cap(cairo_mod.LINE_CAP_ROUND)
+
+    for phase in (0.0, 0.5):
+        head = ((t + phase) % 1.0) * perim
+        for j in range(steps):
+            u = 1.0 - (j / steps)
+            p0 = _rect_perimeter_point(head - j * step, cw, ch)
+            p1 = _rect_perimeter_point(head - (j + 1) * step, cw, ch)
+            # Skip segment only if corner wrap jumps? No, adjacent steps are continuous along perimeter.
+            ctx.set_source_rgba(outer_rgb[0], outer_rgb[1], outer_rgb[2], 0.34 * (u ** 1.8))
+            ctx.set_line_width(6.5 if highlight_new else 5.5)
+            ctx.move_to(p0[0], p0[1])
+            ctx.line_to(p1[0], p1[1])
+            ctx.stroke()
+
+            ctx.set_source_rgba(core_rgb[0], core_rgb[1], core_rgb[2], 0.80 * (u ** 2.4))
+            ctx.set_line_width(2.6 if highlight_new else 2.2)
+            ctx.move_to(p0[0], p0[1])
+            ctx.line_to(p1[0], p1[1])
+            ctx.stroke()
+
+    ctx.restore()
+
+
+def build_animated_triptych(
+    left_img: Path,
+    center_img: Path,
+    right_img: Path,
+    output_path: Path,
+    width: int,
+    height: int,
+    highlight_new: bool = False,
+) -> bool:
+    """
+    Render a seamless-loop H.264 MP4 triptych wallpaper using ImageMagick (PNG32 layers),
+    PyCairo (procedural chakra aura, border sheen, drifting embers & leaves), and FFmpeg.
+    Returns True on success, False if PyCairo or FFmpeg is unavailable.
+    """
+    try:
+        import cairo
+    except ImportError:
+        log("PyCairo not available; falling back to static JPEG triptych.")
+        return False
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        log("ffmpeg not found; falling back to static JPEG triptych.")
+        return False
+
+    # Enforce even dimensions for H.264 yuv420p
+    width &= ~1
+    height &= ~1
+    total_frames = ANIM_FPS * ANIM_DURATION_SEC
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    center_h = int(height * 0.90)
+    side_h = int(height * 0.82)
+    center_max_w = int(width * 0.30)
+    side_max_w = int(width * 0.27)
+    gap = int(width * 0.028)
+
+    center_border_color = "#ff7b24" if highlight_new else "#d47635"
+    side_border_color = "#3b2c24"
+    center_border = 3 if highlight_new else 2
+    side_border = 2
+    glow_color = "#ff7b24" if highlight_new else "#e67e22"
+
+    bg_w = int(width * 1.08) & ~1
+    bg_h = int(height * 1.08) & ~1
+
+    with tempfile.TemporaryDirectory(prefix="naruto_anim_") as tmpdir:
+        tmp = Path(tmpdir)
+        bg_path = tmp / "bg.png"
+
+        # 1. Oversized blurred & darkened ambient backdrop (PNG32 for PyCairo compatibility)
+        subprocess.run(
+            [
+                "magick",
+                str(center_img),
+                "-auto-orient",
+                "-resize",
+                f"{bg_w}x{bg_h}^",
+                "-gravity",
+                "center",
+                "-extent",
+                f"{bg_w}x{bg_h}",
+                "-blur",
+                "0x28",
+                "-modulate",
+                "88,110,100",
+                "-fill",
+                "#141110",
+                "-colorize",
+                "58%",
+                f"PNG32:{bg_path}",
+            ],
+            check=True,
+        )
+
+        # 2. Separate framed panel & symmetric drop shadow PNG32 layers for exact alignment
+        def make_panel_layers(
+            src: Path, prefix: str, max_w: int, max_h: int, border_px: int, border_col: str
+        ) -> tuple[Path, Path, int, int]:
+            framed = tmp / f"{prefix}_framed.png"
+            shadow = tmp / f"{prefix}_shadow.png"
+            subprocess.run(
+                [
+                    "magick",
+                    str(src),
+                    "-auto-orient",
+                    "-resize",
+                    f"{max_w}x{max_h}",
+                    "-bordercolor",
+                    border_col,
+                    "-border",
+                    str(border_px),
+                    f"PNG32:{framed}",
+                ],
+                check=True,
+            )
+            fw, fh = get_image_size(framed)
+            subprocess.run(
+                [
+                    "magick",
+                    str(framed),
+                    "-background",
+                    "black",
+                    "-shadow",
+                    "72x18+0+0",
+                    "+repage",
+                    f"PNG32:{shadow}",
+                ],
+                check=True,
+            )
+            return framed, shadow, fw, fh
+
+        l_framed, l_shadow, lw, _ = make_panel_layers(
+            left_img, "left", side_max_w, side_h, side_border, side_border_color
+        )
+        c_framed, c_shadow, cw, ch = make_panel_layers(
+            center_img, "center", center_max_w, center_h, center_border, center_border_color
+        )
+        r_framed, r_shadow, rw, _ = make_panel_layers(
+            right_img, "right", side_max_w, side_h, side_border, side_border_color
+        )
+
+        # 3. Soft center panel chakra aura glow (symmetric around cw x ch)
+        glow_margin = 120
+        glow_path = tmp / "center_glow.png"
+        subprocess.run(
+            [
+                "magick",
+                "-size",
+                f"{cw}x{ch}",
+                f"xc:{glow_color}",
+                "-bordercolor",
+                "none",
+                "-border",
+                str(glow_margin),
+                "-blur",
+                "0x34",
+                f"PNG32:{glow_path}",
+            ],
+            check=True,
+        )
+
+        # Load surfaces into PyCairo
+        bg_surf = cairo.ImageSurface.create_from_png(str(bg_path))
+        l_framed_surf = cairo.ImageSurface.create_from_png(str(l_framed))
+        l_shadow_surf = cairo.ImageSurface.create_from_png(str(l_shadow))
+        c_framed_surf = cairo.ImageSurface.create_from_png(str(c_framed))
+        c_shadow_surf = cairo.ImageSurface.create_from_png(str(c_shadow))
+        r_framed_surf = cairo.ImageSurface.create_from_png(str(r_framed))
+        r_shadow_surf = cairo.ImageSurface.create_from_png(str(r_shadow))
+        glow_surf = cairo.ImageSurface.create_from_png(str(glow_path))
+
+        cx = width * 0.5
+        cy = height * 0.5
+        left_cx = cx - ((cw * 0.5) + gap + (lw * 0.5))
+        right_cx = cx + ((cw * 0.5) + gap + (rw * 0.5))
+
+        # Deterministic particle seed per triptych combination
+        rng = random.Random(f"{left_img.name}|{center_img.name}|{right_img.name}")
+        ember_colors = (
+            (1.0, 0.482, 0.141),  # #ff7b24
+            (1.0, 0.620, 0.239),  # #ff9e3d
+            (1.0, 0.824, 0.490),  # #ffd27d
+            (1.0, 0.353, 0.122),  # #ff5a1f
+        )
+
+        # Background bokeh embers (behind panels)
+        bg_embers = [
+            {
+                "x0": rng.uniform(0.0, width),
+                "y0": rng.random(),
+                "ky": rng.choice((1, 2)),
+                "sway_f": rng.choice((1, 2)),
+                "sway_a": rng.uniform(10.0, 28.0),
+                "phase": rng.uniform(0.0, math.tau),
+                "r": rng.uniform(4.0, 14.0),
+                "tw_f": rng.choice((1, 2, 3)),
+                "tw_p": rng.uniform(0.0, math.tau),
+                "alpha": rng.uniform(0.14, 0.32),
+                "color": rng.choice(ember_colors),
+            }
+            for _ in range(36)
+        ]
+
+        # Subtle Konoha wind leaves (behind panels, on ambient backdrop)
+        leaves = [
+            {
+                "x0": rng.random(),
+                "y0": rng.random(),
+                "kx": 1,
+                "ky": rng.choice((1, 1, 2)),
+                "sway_f": rng.choice((1, 2)),
+                "sway_a": rng.uniform(14.0, 32.0),
+                "phase": rng.uniform(0.0, math.tau),
+                "rot0": rng.uniform(-0.8, 0.8),
+                "rot_a": rng.uniform(0.28, 0.52),
+                "rot_f": rng.choice((1, 2)),
+                "size": rng.uniform(11.0, 20.0),
+                "alpha": rng.uniform(0.14, 0.24),
+                "dir": rng.choice((-1.0, 1.0)),
+            }
+            for _ in range(7)
+        ]
+
+        # Foreground micro-sparks (in front of panels)
+        fg_sparks = [
+            {
+                "x0": rng.uniform(0.0, width),
+                "y0": rng.random(),
+                "ky": rng.choice((1, 2, 3)),
+                "sway_f": rng.choice((1, 2)),
+                "sway_a": rng.uniform(6.0, 18.0),
+                "phase": rng.uniform(0.0, math.tau),
+                "r": rng.uniform(1.4, 3.0),
+                "tw_f": rng.choice((2, 3, 4)),
+                "tw_p": rng.uniform(0.0, math.tau),
+                "alpha": rng.uniform(0.20, 0.48),
+                "color": rng.choice(ember_colors),
+            }
+            for _ in range(20)
+        ]
+
+        def draw_centered(ctx, surf, x: float, y: float, alpha: float = 1.0, filter_mode=None) -> None:
+            ctx.save()
+            ctx.set_source_surface(surf, x - surf.get_width() * 0.5, y - surf.get_height() * 0.5)
+            if filter_mode is not None:
+                ctx.get_source().set_filter(filter_mode)
+            if alpha >= 0.999:
+                ctx.paint()
+            else:
+                ctx.paint_with_alpha(alpha)
+            ctx.restore()
+
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+        if surface.get_stride() != width * 4:
+            raise RuntimeError(
+                f"Unexpected Cairo stride {surface.get_stride()} for width {width}"
+            )
+        ctx = cairo.Context(surface)
+
+        tmp_out = output_path.with_suffix(".tmp.mp4")
+        ffmpeg_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(ANIM_FPS),
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-profile:v",
+            "high",
+            "-crf",
+            str(ANIM_CRF),
+            "-preset",
+            ANIM_PRESET,
+            "-movflags",
+            "+faststart",
+            "-an",
+            str(tmp_out),
+        ]
+
+        proc = subprocess.Popen(
+            ffmpeg_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        assert proc.stderr is not None
+
+        span_y_bg = height + 120.0
+        span_y_fg = height + 60.0
+        span_x_leaf = width + 180.0
+        span_y_leaf = height + 140.0
+        shadow_offset_y = 10.0
+
+        try:
+            for frame_idx in range(total_frames):
+                t = frame_idx / total_frames
+                tau = math.tau * t
+
+                # 1. Opaque blurred ambient backdrop with subtle Lissajous pan & breathing scale
+                bg_dx = math.sin(tau) * width * 0.008
+                bg_dy = math.sin(2.0 * tau + 0.4) * height * 0.006
+                bg_scale = 1.0 + 0.0075 * (1.0 - math.cos(tau))
+
+                ctx.save()
+                ctx.set_operator(cairo.OPERATOR_SOURCE)
+                ctx.translate(cx + bg_dx, cy + bg_dy)
+                ctx.scale(bg_scale, bg_scale)
+                ctx.set_source_surface(
+                    bg_surf, -bg_surf.get_width() * 0.5, -bg_surf.get_height() * 0.5
+                )
+                ctx.get_source().set_filter(cairo.FILTER_BILINEAR)
+                ctx.paint()
+                ctx.restore()
+
+                ctx.set_operator(cairo.OPERATOR_OVER)
+
+                # 2. Ambient warm chakra radial glow pulsing behind center panel
+                ambient_alpha = 0.08 + 0.04 * (1.0 - math.cos(2.0 * tau))
+                ctx.save()
+                ctx.set_operator(cairo.OPERATOR_ADD)
+                rad = cairo.RadialGradient(cx, cy, height * 0.05, cx, cy, width * 0.42)
+                rad.add_color_stop_rgba(0.0, 1.0, 0.482, 0.141, ambient_alpha)
+                rad.add_color_stop_rgba(0.55, 1.0, 0.353, 0.122, ambient_alpha * 0.42)
+                rad.add_color_stop_rgba(1.0, 1.0, 0.353, 0.122, 0.0)
+                ctx.set_source(rad)
+                ctx.paint()
+                ctx.restore()
+
+                # 3a. Background Konoha wind leaves (behind panels)
+                for leaf in leaves:
+                    lx = ((leaf["x0"] + leaf["dir"] * leaf["kx"] * t) % 1.0) * span_x_leaf - 90.0
+                    ly = ((leaf["y0"] + leaf["ky"] * t) % 1.0) * span_y_leaf - 70.0
+                    lx += math.sin(leaf["sway_f"] * tau + leaf["phase"]) * leaf["sway_a"]
+                    rot = leaf["rot0"] + math.sin(leaf["rot_f"] * tau + leaf["phase"]) * leaf["rot_a"]
+                    ctx.save()
+                    ctx.translate(lx, ly)
+                    ctx.rotate(rot)
+                    ctx.set_source_rgba(0.88, 0.58, 0.24, leaf["alpha"])
+                    _draw_konoha_leaf(ctx, leaf["size"])
+                    ctx.restore()
+
+                # 3b. Background bokeh embers (behind panels)
+                ctx.save()
+                ctx.set_operator(cairo.OPERATOR_ADD)
+                for e in bg_embers:
+                    ex = e["x0"] + math.sin(e["sway_f"] * tau + e["phase"]) * e["sway_a"]
+                    ey = ((e["y0"] - e["ky"] * t) % 1.0) * span_y_bg - 60.0
+                    twinkle = 0.72 + 0.28 * math.sin(e["tw_f"] * tau + e["tw_p"])
+                    alpha = e["alpha"] * twinkle
+                    cr, cg, cb = e["color"]
+                    grad = cairo.RadialGradient(ex, ey, 0.0, ex, ey, e["r"])
+                    grad.add_color_stop_rgba(0.0, cr, cg, cb, alpha)
+                    grad.add_color_stop_rgba(0.42, cr, cg, cb, alpha * 0.45)
+                    grad.add_color_stop_rgba(1.0, cr, cg, cb, 0.0)
+                    ctx.set_source(grad)
+                    ctx.arc(ex, ey, e["r"], 0.0, math.tau)
+                    ctx.fill()
+                ctx.restore()
+
+                # 4. Side panels with gentle opposite-phase vertical float
+                left_dy = math.sin(tau) * height * 0.0042
+                right_dy = math.sin(tau + math.pi) * height * 0.0042
+
+                draw_centered(ctx, l_shadow_surf, left_cx, cy + left_dy + shadow_offset_y)
+                draw_centered(ctx, l_framed_surf, left_cx, cy + left_dy)
+
+                draw_centered(ctx, r_shadow_surf, right_cx, cy + right_dy + shadow_offset_y)
+                draw_centered(ctx, r_framed_surf, right_cx, cy + right_dy)
+
+                # 5. Center panel: breathing aura, shadow, crisp artwork, and animated border sheen
+                center_dy = math.sin(tau + math.pi * 0.5) * height * 0.0032
+                center_scale = 1.0 + 0.0025 * (1.0 - math.cos(tau))
+                aura_alpha = 0.37 + 0.15 * math.sin(2.0 * tau - 0.5)
+
+                ctx.save()
+                ctx.translate(cx, cy + center_dy)
+                ctx.scale(center_scale, center_scale)
+
+                # Pulsing outer chakra aura
+                ctx.save()
+                ctx.set_operator(cairo.OPERATOR_ADD)
+                ctx.set_source_surface(
+                    glow_surf, -glow_surf.get_width() * 0.5, -glow_surf.get_height() * 0.5
+                )
+                ctx.paint_with_alpha(aura_alpha)
+                ctx.restore()
+
+                # Drop shadow & crisp panel artwork
+                ctx.set_source_surface(
+                    c_shadow_surf,
+                    -c_shadow_surf.get_width() * 0.5,
+                    -c_shadow_surf.get_height() * 0.5 + shadow_offset_y,
+                )
+                ctx.paint()
+
+                ctx.set_source_surface(
+                    c_framed_surf,
+                    -c_framed_surf.get_width() * 0.5,
+                    -c_framed_surf.get_height() * 0.5,
+                )
+                ctx.get_source().set_filter(cairo.FILTER_BILINEAR)
+                ctx.paint()
+
+                # Sleek animated border sheen aligned exactly to center panel outer border
+                _draw_border_sheen(ctx, cairo, float(cw), float(ch), t, highlight_new)
+                ctx.restore()
+
+                # 6. Foreground micro-sparks (in front of panels)
+                ctx.save()
+                ctx.set_operator(cairo.OPERATOR_ADD)
+                for s in fg_sparks:
+                    sx = s["x0"] + math.sin(s["sway_f"] * tau + s["phase"]) * s["sway_a"]
+                    sy = ((s["y0"] - s["ky"] * t) % 1.0) * span_y_fg - 30.0
+                    twinkle = 0.55 + 0.45 * math.sin(s["tw_f"] * tau + s["tw_p"])
+                    alpha = s["alpha"] * twinkle
+                    cr, cg, cb = s["color"]
+                    halo_r = s["r"] * 3.0
+                    grad = cairo.RadialGradient(sx, sy, 0.0, sx, sy, halo_r)
+                    grad.add_color_stop_rgba(0.0, 1.0, 0.94, 0.82, alpha)
+                    grad.add_color_stop_rgba(0.32, cr, cg, cb, alpha * 0.65)
+                    grad.add_color_stop_rgba(1.0, cr, cg, cb, 0.0)
+                    ctx.set_source(grad)
+                    ctx.arc(sx, sy, halo_r, 0.0, math.tau)
+                    ctx.fill()
+                ctx.restore()
+
+                surface.flush()
+                proc.stdin.write(surface.get_data())
+
+            proc.stdin.close()
+            stderr_bytes = proc.stderr.read()
+            ret = proc.wait()
+            if ret != 0:
+                err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"ffmpeg exited with code {ret}: {err_msg}")
+        except Exception:
+            if proc.stdin and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            stderr_bytes = proc.stderr.read() if proc.stderr else b""
+            proc.wait()
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+            if stderr_bytes:
+                log(f"ffmpeg stderr: {stderr_bytes.decode('utf-8', errors='replace').strip()}")
+            raise
+
+        tmp_out.replace(output_path)
+    return True
+
+
 def prune_collages(keep_path: Path) -> None:
     if not BACKGROUNDS_DIR.exists():
         return
@@ -352,7 +880,7 @@ def prune_collages(keep_path: Path) -> None:
         [
             p
             for p in BACKGROUNDS_DIR.iterdir()
-            if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+            if p.is_file() and p.suffix.lower() in COLLAGE_EXTS
         ],
         key=lambda p: p.stat().st_mtime,
         reverse=True,
@@ -465,6 +993,80 @@ def pick_side_images(
     return first, second
 
 
+def ensure_theme_preview(collage_path: Path) -> None:
+    preview_path = THEME_DIR / "preview.png"
+    if not THEME_DIR.exists() or preview_path.exists():
+        return
+    try:
+        if collage_path.suffix.lower() in VIDEO_EXTS:
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(collage_path),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=960:540",
+                        str(preview_path),
+                    ],
+                    check=True,
+                )
+        else:
+            subprocess.run(
+                ["magick", str(collage_path), "-resize", "960x540", str(preview_path)],
+                check=True,
+            )
+    except Exception:
+        pass
+
+
+def render_collage(
+    left_raw: Path,
+    center_raw: Path,
+    right_raw: Path,
+    stem: str,
+    width: int,
+    height: int,
+    highlight_new: bool,
+    want_video: bool,
+) -> Path:
+    if want_video:
+        mp4_path = BACKGROUNDS_DIR / f"{stem}.mp4"
+        log(f"Building animated {width}x{height} triptych ({ANIM_DURATION_SEC}s @ {ANIM_FPS}fps) -> {mp4_path}")
+        try:
+            if build_animated_triptych(
+                left_img=left_raw,
+                center_img=center_raw,
+                right_img=right_raw,
+                output_path=mp4_path,
+                width=width,
+                height=height,
+                highlight_new=highlight_new,
+            ):
+                return mp4_path
+        except Exception as err:
+            log(f"Animated triptych failed ({err}); falling back to static JPEG.")
+
+    jpg_path = BACKGROUNDS_DIR / f"{stem}.jpg"
+    log(f"Building static {width}x{height} triptych -> {jpg_path}")
+    build_triptych(
+        left_img=left_raw,
+        center_img=center_raw,
+        right_img=right_raw,
+        output_path=jpg_path,
+        width=width,
+        height=height,
+        highlight_new=highlight_new,
+    )
+    return jpg_path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync Naruto wallpapers for Omarchy")
     parser.add_argument(
@@ -487,6 +1089,16 @@ def main() -> int:
         action="store_true",
         help="If already synced today and theme is active, ensure today's collage is set",
     )
+    parser.add_argument(
+        "--static",
+        action="store_true",
+        help="Generate a static JPEG triptych instead of an animated MP4 video",
+    )
+    parser.add_argument(
+        "--reanimate",
+        action="store_true",
+        help="Rebuild today's existing triptych panels as an animated MP4 (or JPEG with --static) without scraping",
+    )
     args = parser.parse_args()
 
     active_theme = current_theme_name()
@@ -494,8 +1106,72 @@ def main() -> int:
         log(f"Active theme is '{active_theme}' (not '{THEME_SLUG}'); skipping.")
         return 0
 
-    today = dt.date.today().isoformat()
+    want_video = not args.static
     state = load_state()
+
+    if args.reanimate:
+        last_panels = state.get("last_panels", [])
+        if len(last_panels) != 3:
+            log("Error: state.json does not contain 'last_panels' to reanimate.")
+            return 1
+        left_rel, featured, right_rel = last_panels
+        last_collage_str = state.get("last_collage", "")
+        prev_path = Path(last_collage_str) if last_collage_str else None
+        if prev_path and prev_path.stem:
+            stem = prev_path.stem
+            is_new = "_new_" in stem
+        else:
+            today = dt.date.today().isoformat()
+            short_hash = hashlib.sha1(f"{left_rel}|{featured}|{right_rel}".encode()).hexdigest()[:8]
+            feat_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(featured).stem)[:32]
+            stem = f"{today}_{feat_stem}_{short_hash}"
+            is_new = False
+
+        log(f"Reanimating current triptych -> left: {Path(left_rel).name}, center: {Path(featured).name}, right: {Path(right_rel).name}")
+        left_raw = download_raw(left_rel)
+        center_raw = download_raw(featured)
+        right_raw = download_raw(right_rel)
+
+        width, height = get_monitor_resolution()
+        collage_path = render_collage(
+            left_raw=left_raw,
+            center_raw=center_raw,
+            right_raw=right_raw,
+            stem=stem,
+            width=width,
+            height=height,
+            highlight_new=is_new,
+            want_video=want_video,
+        )
+
+        # Remove superseded sibling with the same stem (e.g. .jpg replaced by .mp4)
+        for ext in COLLAGE_EXTS:
+            sibling = BACKGROUNDS_DIR / f"{stem}{ext}"
+            if sibling.exists() and sibling.resolve() != collage_path.resolve():
+                try:
+                    sibling.unlink()
+                    log(f"Removed superseded collage {sibling}")
+                except OSError:
+                    pass
+
+        prune_collages(collage_path)
+        remember_theme_background(collage_path)
+        ensure_theme_preview(collage_path)
+
+        state["last_collage"] = str(collage_path)
+        save_state(state)
+
+        if active_theme == THEME_SLUG or args.force_apply:
+            log(f"Applying wallpaper to active theme '{active_theme or THEME_SLUG}'...")
+            apply_background(collage_path)
+        else:
+            log(
+                f"Saved reanimated Naruto collage to {collage_path}, but active theme is "
+                f"'{active_theme}' — will apply automatically when switching to '{THEME_SLUG}'."
+            )
+        return 0
+
+    today = dt.date.today().isoformat()
 
     gallery, calendars = scrape_wallpapers()
     scraped = calendars + gallery
@@ -565,32 +1241,21 @@ def main() -> int:
     short_hash = hashlib.sha1(f"{left_rel}|{featured}|{right_rel}".encode()).hexdigest()[:8]
     feat_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(featured).stem)[:32]
     tag = "new_" if is_new else ""
-    collage_name = f"{today}_{tag}{feat_stem}_{short_hash}.jpg"
-    collage_path = BACKGROUNDS_DIR / collage_name
+    stem = f"{today}_{tag}{feat_stem}_{short_hash}"
 
-    log(f"Building {width}x{height} triptych -> {collage_path}")
-    build_triptych(
-        left_img=left_raw,
-        center_img=center_raw,
-        right_img=right_raw,
-        output_path=collage_path,
+    collage_path = render_collage(
+        left_raw=left_raw,
+        center_raw=center_raw,
+        right_raw=right_raw,
+        stem=stem,
         width=width,
         height=height,
         highlight_new=is_new,
+        want_video=want_video,
     )
     prune_collages(collage_path)
     remember_theme_background(collage_path)
-
-    # Also ensure theme preview.png exists so the theme looks great in menus
-    preview_path = THEME_DIR / "preview.png"
-    if THEME_DIR.exists() and not preview_path.exists():
-        try:
-            subprocess.run(
-                ["magick", str(collage_path), "-resize", "960x540", str(preview_path)],
-                check=True,
-            )
-        except Exception:
-            pass
+    ensure_theme_preview(collage_path)
 
     state.update(
         {
