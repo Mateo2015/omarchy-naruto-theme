@@ -11,6 +11,7 @@ it when the active Omarchy theme is 'naruto'.
 from __future__ import annotations
 
 import argparse
+import colorsys
 import datetime as dt
 import hashlib
 import json
@@ -214,6 +215,92 @@ def get_image_size(path: Path) -> tuple[int, int]:
     return int(w_str), int(h_str)
 
 
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def _rgb_to_hex(rgb: tuple[float, float, float]) -> str:
+    r = int(round(_clamp(rgb[0], 0.0, 1.0) * 255.0))
+    g = int(round(_clamp(rgb[1], 0.0, 1.0) * 255.0))
+    b = int(round(_clamp(rgb[2], 0.0, 1.0) * 255.0))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def extract_accent_palette(image_path: Path, highlight_new: bool = False) -> dict:
+    """
+    Extract the dominant vibrant hue from the center wallpaper via ImageMagick
+    histogram analysis and derive a harmonious luminous palette for borders,
+    aura, sheen, embers, sparks, and leaves. Falls back to classic Naruto orange
+    for monochrome or low-saturation artwork.
+    """
+    h, s = 24.0 / 360.0, 0.86
+    try:
+        out = subprocess.check_output(
+            [
+                "magick",
+                str(image_path),
+                "-auto-orient",
+                "-resize",
+                "96x96",
+                "-colors",
+                "12",
+                "-depth",
+                "8",
+                "-format",
+                "%c",
+                "histogram:info:",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        best: tuple[float, float] | None = None
+        best_score = -1.0
+        for line in out.splitlines():
+            m = re.search(r"(\d+):\s*\(\s*(\d+),\s*(\d+),\s*(\d+)", line)
+            if not m:
+                continue
+            cnt = int(m.group(1))
+            r = int(m.group(2)) / 255.0
+            g = int(m.group(3)) / 255.0
+            b = int(m.group(4)) / 255.0
+            ch, cs, cv = colorsys.rgb_to_hsv(r, g, b)
+            if cs < 0.20 or cv < 0.18:
+                continue
+            score = (cnt ** 0.55) * (cs ** 1.6) * (0.4 + 0.6 * min(cv, 0.92))
+            if score > best_score:
+                best_score = score
+                best = (ch, cs)
+        if best is not None:
+            h, s = best
+    except Exception:
+        pass
+
+    border_rgb = (
+        colorsys.hsv_to_rgb(h, _clamp(s, 0.72, 0.92), 0.98)
+        if highlight_new
+        else colorsys.hsv_to_rgb(h, _clamp(s, 0.58, 0.82), 0.86)
+    )
+    glow_rgb = colorsys.hsv_to_rgb(h, _clamp(s, 0.68, 0.92), 0.96)
+
+    return {
+        "hue_deg": round(h * 360.0, 1),
+        "border_hex": _rgb_to_hex(border_rgb),
+        "glow_hex": _rgb_to_hex(glow_rgb),
+        "ambient_primary": colorsys.hsv_to_rgb(h, _clamp(s, 0.68, 0.92), 0.98),
+        "ambient_outer": colorsys.hsv_to_rgb((h - 0.03) % 1.0, _clamp(s, 0.72, 0.95), 0.90),
+        "sheen_outer": colorsys.hsv_to_rgb(h, _clamp(s, 0.72, 0.94), 0.98),
+        "sheen_core": colorsys.hsv_to_rgb((h + 0.035) % 1.0, _clamp(s * 0.45, 0.28, 0.50), 1.0),
+        "ember_colors": (
+            colorsys.hsv_to_rgb(h, _clamp(s, 0.70, 0.92), 0.98),
+            colorsys.hsv_to_rgb((h + 0.03) % 1.0, _clamp(s, 0.62, 0.85), 1.0),
+            colorsys.hsv_to_rgb((h + 0.05) % 1.0, _clamp(s * 0.48, 0.30, 0.52), 1.0),
+            colorsys.hsv_to_rgb((h - 0.035) % 1.0, _clamp(s, 0.75, 0.95), 0.92),
+        ),
+        "leaf_color": colorsys.hsv_to_rgb((h + 0.02) % 1.0, _clamp(s, 0.50, 0.72), 0.86),
+        "spark_core": colorsys.hsv_to_rgb((h + 0.02) % 1.0, 0.16, 1.0),
+    }
+
+
 def build_triptych(
     left_img: Path,
     center_img: Path,
@@ -234,7 +321,8 @@ def build_triptych(
     side_max_w = int(width * 0.27)
     gap = int(width * 0.028)
 
-    center_border_color = "#ff7b24" if highlight_new else "#d47635"
+    palette = extract_accent_palette(center_img, highlight_new=highlight_new)
+    center_border_color = palette["border_hex"]
     side_border_color = "#3b2c24"
     center_border = 3 if highlight_new else 2
     side_border = 2
@@ -387,15 +475,17 @@ def _rect_perimeter_point(s: float, w: float, h: float) -> tuple[float, float]:
     return (-hw, hh - s)
 
 
-def _draw_border_sheen(ctx, cairo_mod, cw: float, ch: float, t: float, highlight_new: bool) -> None:
+def _draw_border_sheen(
+    ctx, cairo_mod, cw: float, ch: float, t: float, highlight_new: bool, palette: dict
+) -> None:
     """Draw two opposite-phase chakra light glints gliding along the center panel border."""
     perim = 2.0 * (cw + ch)
     trail_len = perim * 0.14
     steps = 28
     step = trail_len / steps
 
-    outer_rgb = (1.0, 0.482, 0.141) if highlight_new else (0.94, 0.50, 0.16)
-    core_rgb = (1.0, 0.87, 0.58) if highlight_new else (1.0, 0.82, 0.49)
+    outer_rgb = palette["sheen_outer"]
+    core_rgb = palette["sheen_core"]
 
     ctx.save()
     ctx.set_operator(cairo_mod.OPERATOR_ADD)
@@ -460,11 +550,13 @@ def build_animated_triptych(
     side_max_w = int(width * 0.27)
     gap = int(width * 0.028)
 
-    center_border_color = "#ff7b24" if highlight_new else "#d47635"
+    palette = extract_accent_palette(center_img, highlight_new=highlight_new)
+    log(f"Dynamic center accent: {palette['glow_hex']} (hue {palette['hue_deg']}°)")
+    center_border_color = palette["border_hex"]
     side_border_color = "#3b2c24"
     center_border = 3 if highlight_new else 2
     side_border = 2
-    glow_color = "#ff7b24" if highlight_new else "#e67e22"
+    glow_color = palette["glow_hex"]
 
     bg_w = int(width * 1.08) & ~1
     bg_h = int(height * 1.08) & ~1
@@ -582,12 +674,11 @@ def build_animated_triptych(
 
         # Deterministic particle seed per triptych combination
         rng = random.Random(f"{left_img.name}|{center_img.name}|{right_img.name}")
-        ember_colors = (
-            (1.0, 0.482, 0.141),  # #ff7b24
-            (1.0, 0.620, 0.239),  # #ff9e3d
-            (1.0, 0.824, 0.490),  # #ffd27d
-            (1.0, 0.353, 0.122),  # #ff5a1f
-        )
+        ember_colors = palette["ember_colors"]
+        ambient_primary = palette["ambient_primary"]
+        ambient_outer = palette["ambient_outer"]
+        leaf_rgb = palette["leaf_color"]
+        spark_core = palette["spark_core"]
 
         # Background bokeh embers (behind panels)
         bg_embers = [
@@ -738,9 +829,15 @@ def build_animated_triptych(
                 ctx.save()
                 ctx.set_operator(cairo.OPERATOR_ADD)
                 rad = cairo.RadialGradient(cx, cy, height * 0.05, cx, cy, width * 0.42)
-                rad.add_color_stop_rgba(0.0, 1.0, 0.482, 0.141, ambient_alpha)
-                rad.add_color_stop_rgba(0.55, 1.0, 0.353, 0.122, ambient_alpha * 0.42)
-                rad.add_color_stop_rgba(1.0, 1.0, 0.353, 0.122, 0.0)
+                rad.add_color_stop_rgba(
+                    0.0, ambient_primary[0], ambient_primary[1], ambient_primary[2], ambient_alpha
+                )
+                rad.add_color_stop_rgba(
+                    0.55, ambient_outer[0], ambient_outer[1], ambient_outer[2], ambient_alpha * 0.42
+                )
+                rad.add_color_stop_rgba(
+                    1.0, ambient_outer[0], ambient_outer[1], ambient_outer[2], 0.0
+                )
                 ctx.set_source(rad)
                 ctx.paint()
                 ctx.restore()
@@ -754,7 +851,7 @@ def build_animated_triptych(
                     ctx.save()
                     ctx.translate(lx, ly)
                     ctx.rotate(rot)
-                    ctx.set_source_rgba(0.88, 0.58, 0.24, leaf["alpha"])
+                    ctx.set_source_rgba(leaf_rgb[0], leaf_rgb[1], leaf_rgb[2], leaf["alpha"])
                     _draw_konoha_leaf(ctx, leaf["size"])
                     ctx.restore()
 
@@ -821,7 +918,7 @@ def build_animated_triptych(
                 ctx.paint()
 
                 # Sleek animated border sheen aligned exactly to center panel outer border
-                _draw_border_sheen(ctx, cairo, float(cw), float(ch), t, highlight_new)
+                _draw_border_sheen(ctx, cairo, float(cw), float(ch), t, highlight_new, palette)
                 ctx.restore()
 
                 # 6. Foreground micro-sparks (in front of panels)
@@ -835,7 +932,7 @@ def build_animated_triptych(
                     cr, cg, cb = s["color"]
                     halo_r = s["r"] * 3.0
                     grad = cairo.RadialGradient(sx, sy, 0.0, sx, sy, halo_r)
-                    grad.add_color_stop_rgba(0.0, 1.0, 0.94, 0.82, alpha)
+                    grad.add_color_stop_rgba(0.0, spark_core[0], spark_core[1], spark_core[2], alpha)
                     grad.add_color_stop_rgba(0.32, cr, cg, cb, alpha * 0.65)
                     grad.add_color_stop_rgba(1.0, cr, cg, cb, 0.0)
                     ctx.set_source(grad)
